@@ -1,0 +1,131 @@
+# Dockerfile.operator — Optimized build for Operator-OS
+# Multi-stage build: Go server → minimal Alpine runtime with Firefox ESR
+
+# ============================================================
+# Stage 1: Build the Go server binary
+# ============================================================
+FROM golang:1.24-alpine AS builder
+
+RUN apk add --no-cache git gcc musl-dev libx11-dev libxrandr-dev \
+    libxtst-dev libxfixes-dev gstreamer-dev gst-plugins-base-dev
+
+WORKDIR /src
+COPY server/ ./server/
+WORKDIR /src/server
+
+RUN go mod download
+RUN CGO_ENABLED=1 GOOS=linux go build \
+    -ldflags="-s -w -X main.version=operator" \
+    -trimpath \
+    -o /usr/bin/neko \
+    ./cmd/neko
+
+# Build plugins
+RUN if [ -d "cmd/plugins" ]; then \
+        go build -trimpath -o /plugins/ ./cmd/plugins/...; \
+    fi
+
+# ============================================================
+# Stage 2: Build X11 input/display drivers
+# ============================================================
+FROM alpine:3.21 AS xorg-deps
+
+RUN apk add --no-cache build-base xorg-server-dev
+
+COPY utils/xorg-deps/ /src/
+WORKDIR /src
+RUN if [ -f Makefile ]; then make; fi
+
+# ============================================================
+# Stage 3: Minimal runtime
+# ============================================================
+FROM alpine:3.21
+
+LABEL maintainer="Operator Online <infra@operator.onl>"
+LABEL org.opencontainers.image.title="go-browser"
+LABEL org.opencontainers.image.description="Real browser access for AI agents — Operator-OS"
+LABEL org.opencontainers.image.source="https://github.com/operatoronline/go-browser"
+LABEL org.opencontainers.image.license="Apache-2.0"
+
+# Runtime dependencies — minimal set for Firefox ESR + virtual display
+RUN apk add --no-cache \
+    firefox-esr \
+    xvfb \
+    xorg-server \
+    dbus \
+    font-noto \
+    font-noto-emoji \
+    mesa-dri-gallium \
+    mesa-gl \
+    libpulse \
+    gstreamer \
+    gst-plugins-base \
+    gst-plugins-good \
+    gst-plugins-bad \
+    openbox \
+    curl \
+    && rm -rf /var/cache/apk/* /tmp/*
+
+# Create non-root user for browser process
+RUN addgroup -S operator && adduser -S -G operator operator
+
+# Copy built artifacts
+COPY --from=builder /usr/bin/neko /usr/bin/neko
+COPY --from=xorg-deps /usr/local/lib/xorg/modules/drivers/ /usr/lib/xorg/modules/drivers/ 2>/dev/null || true
+COPY --from=xorg-deps /usr/local/lib/xorg/modules/input/ /usr/lib/xorg/modules/input/ 2>/dev/null || true
+
+# Configuration
+COPY config.yml /etc/neko/neko.yaml
+RUN mkdir -p /etc/neko/plugins /home/operator/.mozilla /tmp/.X11-unix \
+    && chown -R operator:operator /home/operator /tmp/.X11-unix
+
+# ============================================================
+# Operator-OS environment configuration
+# ============================================================
+ENV OPERATOR_TIER=standard \
+    OPERATOR_POOL_SIZE=1 \
+    OPERATOR_HEALTH_INTERVAL=30s \
+    OPERATOR_SCREENSHOT_QUALITY=80 \
+    OPERATOR_MAX_SESSION_TTL=30m \
+    NEKO_BIND=:8080 \
+    DISPLAY=:99 \
+    MOZ_HEADLESS=0 \
+    # Anti-detection: disable WebDriver flag
+    MOZ_WEBDRIVER= \
+    # Reduce Firefox telemetry
+    MOZ_DATA_REPORTING=0
+
+EXPOSE 8080
+EXPOSE 52000-52100/udp
+
+# Health check — verify HTTP server is responsive
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -sf http://localhost:8080/api/health || exit 1
+
+# Entrypoint script for orchestrated startup
+COPY <<'EOF' /entrypoint.sh
+#!/bin/sh
+set -e
+
+# Start virtual display
+Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
+sleep 1
+
+# Start minimal window manager (needed for proper window sizing)
+DISPLAY=:99 openbox &
+sleep 0.5
+
+# Start D-Bus session (required by Firefox)
+eval $(dbus-launch --sh-syntax)
+export DBUS_SESSION_BUS_ADDRESS
+
+# Launch neko server
+exec /usr/bin/neko serve --config /etc/neko/neko.yaml "$@"
+EOF
+
+RUN chmod +x /entrypoint.sh
+
+USER operator
+WORKDIR /home/operator
+
+ENTRYPOINT ["/entrypoint.sh"]
